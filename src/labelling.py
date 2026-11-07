@@ -1,5 +1,46 @@
+from datetime import timedelta
+
 import polars as pl
 import numpy as np
+
+
+def first_touch_1s(
+        sec_bars: pl.DataFrame,
+        entry_minute_ts,
+        final_minute_ts,
+        entry_price: float,
+        direction: str,
+        target_bps: float = 7.0,
+        stop_bps: float = 4.0,
+):
+    """Return (outcome, second timestamp, same-second tie).
+
+    Uses ts_event/high_1s/low_1s columns. Minute timestamps label the left edge: exclude the signal minute and
+    include the final minute. Outcomes are 'target', 'stop', or None. Ties resolve to 'stop'. Input must contain
+    all trade seconds for the same instrument as the minute bars; seconds without trades need not be filled.
+    """
+    if direction not in ("long", "short"):
+        raise ValueError("direction must be either 'long' or 'short'")
+    if not all(x > 0 for x in (entry_price, target_bps, stop_bps)):
+        raise ValueError("entry_price, target_bps and stop_bps must be positive")
+    start = entry_minute_ts + timedelta(minutes=1)
+    end = final_minute_ts + timedelta(minutes=1)
+    window = sec_bars.filter(
+        (pl.col("ts_event") >= start) & (pl.col("ts_event") < end)
+    )
+    # Duplicate timestamps cannot establish ordering either.
+    window = window.group_by("ts_event").agg(
+        pl.col("high_1s").max(), pl.col("low_1s").min()
+    ).sort("ts_event")
+    sign = 1 if direction == "long" else -1
+    target_px = entry_price + sign * entry_price * target_bps / 10000.0
+    stop_px = entry_price - sign * entry_price * stop_bps / 10000.0
+    for ts, high, low in window.iter_rows():
+        target_hit = high >= target_px if direction == "long" else low <= target_px
+        stop_hit = low <= stop_px if direction == "long" else high >= stop_px
+        if target_hit or stop_hit:
+            return "stop" if stop_hit else "target", ts, target_hit and stop_hit
+    return None, None, False
 
 
 def label_momentum_episodes(
@@ -13,11 +54,42 @@ def label_momentum_episodes(
         min_horizon: int = 3,
         max_horizon: int = 25,
         cooldown_bars: int = 12,
-        median_std: float = 0.0003  # fixed baseline median std_dev ~ annualized vol of 9.5%
+        median_std: float = 0.0003,  # fixed baseline median std_dev ~ annualized vol of 9.5%
+        sec_bars: pl.DataFrame = None,
 ) -> pl.DataFrame:
-    """Labels path-dependent momentum episodes using Parkinson or close-to-close volatility."""
+    """Label episodes, resolving dual-hit minutes with trade-derived 1s bars.
+
+    Without sec_bars, dual-hit minutes conservatively stop out and are marked
+    'missing_seconds'. Supplied seconds must reproduce each dual-hit minute's
+    extrema, otherwise raise instead of guessing an order from incomplete data.
+    target_mfe_bps remains a minute-OHLC estimate (including the exit minute).
+    """
     if direction not in ["long", "short"]:
         raise ValueError("direction must be either 'long' or 'short'")
+    if sec_bars is not None:
+        sec_bars = sec_bars.select("ts_event", "high_1s", "low_1s").sort("ts_event")
+        timestamps = df["ts_event"].to_list()
+
+    def resolve_dual_hit(s, entry_price):
+        if sec_bars is None:
+            return "stop", "missing_seconds"
+        minute = timestamps[s]
+        start = int(sec_bars["ts_event"].search_sorted(minute, side="left"))
+        end = int(sec_bars["ts_event"].search_sorted(minute + timedelta(minutes=1), side="left"))
+        seconds = sec_bars.slice(start, end - start)
+        if (seconds.is_empty()
+                or seconds["high_1s"].null_count() or seconds["low_1s"].null_count()
+                or not np.isclose(seconds["high_1s"].max(), highs[s], rtol=0, atol=1e-9)
+                or not np.isclose(seconds["low_1s"].min(), lows[s], rtol=0, atol=1e-9)):
+            raise ValueError(f"1s bars do not reproduce dual-hit minute {minute}")
+        # Earlier minutes touched neither barrier; only this minute needs resolving.
+        outcome, _, tied = first_touch_1s(
+            seconds, minute - timedelta(minutes=1), minute, entry_price,
+            direction, target_profit_bps, min_stop_bps,
+        )
+        if outcome is None:
+            raise ValueError(f"No 1s barrier touch found in dual-hit minute {minute}")
+        return outcome, "same_second_stop" if tied else "resolved_1s"
 
     # Compute strictly lagged baselines within each day
     df = (
@@ -70,6 +142,8 @@ def label_momentum_episodes(
     realized_pnl_bps = np.zeros(n, dtype=np.float64)
     end_indices = np.full(n, -1, dtype=np.int32)
     is_candidate = np.zeros(n, dtype=bool)
+    dual_hit_minute = np.zeros(n, dtype=bool)
+    barrier_resolution = ["not_needed"] * n
 
     # Pre-calculate day boundary indices for hard session stops
     day_changed = trade_dates[1:] != trade_dates[:-1]
@@ -129,15 +203,25 @@ def label_momentum_episodes(
                 if highs[s] > peak:
                     peak = highs[s]
 
+                target_hit = highs[s] >= p_start + profit_target
+                stop_hit = lows[s] <= p_start - vol_stop
+                if target_hit and stop_hit:
+                    dual_hit_minute[t] = True
+                    outcome, barrier_resolution[t] = resolve_dual_hit(s, p_start)
+                    tau_end = s
+                    labels[t] = int(outcome == "target")
+                    exit_price = p_start + profit_target if labels[t] else p_start - vol_stop
+                    break
+
                 # UPPER BARRIER: Take profit immediately on expansion target hit
-                if (highs[s] - p_start) >= profit_target:
+                if target_hit:
                     tau_end = s
                     exit_price = p_start + profit_target
                     labels[t] = 1
                     break
 
-                # LOWER BARRIER: Trailing stop loss
-                if (p_start - lows[s]) >= vol_stop:
+                # LOWER BARRIER: Fixed stop loss
+                if stop_hit:
                     tau_end = s
                     exit_price = p_start - vol_stop
                     labels[t] = 0
@@ -169,15 +253,25 @@ def label_momentum_episodes(
                     if lows[s] < trough:
                         trough = lows[s]
 
+                    target_hit = lows[s] <= p_start - profit_target
+                    stop_hit = highs[s] >= p_start + vol_stop
+                    if target_hit and stop_hit:
+                        dual_hit_minute[t] = True
+                        outcome, barrier_resolution[t] = resolve_dual_hit(s, p_start)
+                        tau_end = s
+                        labels[t] = int(outcome == "target")
+                        exit_price = p_start - profit_target if labels[t] else p_start + vol_stop
+                        break
+
                     # LOWER BARRIER: Take profit immediately on downward expansion hit
-                    if (p_start - lows[s]) >= profit_target:
+                    if target_hit:
                         tau_end = s
                         exit_price = p_start - profit_target
                         labels[t] = 1
                         break
 
-                    # UPPER BARRIER: Trailing stop loss (bounce check)
-                    if (highs[s] - p_start) >= vol_stop:
+                    # UPPER BARRIER: Fixed stop loss (bounce check)
+                    if stop_hit:
                         tau_end = s
                         exit_price = p_start + vol_stop
                         labels[t] = 0
@@ -202,7 +296,9 @@ def label_momentum_episodes(
         pl.Series("target_mfe_bps", mfe_bps),
         pl.Series("target_end_idx", end_indices),
         pl.Series("is_candidate", is_candidate),
+        pl.Series("target_dual_hit_minute", dual_hit_minute),
+        pl.Series("target_barrier_resolution", barrier_resolution),
         pl.Series("dynamic_horizon", dynamic_horizons),
-        pl.Series("target_realized_pnl_bps", realized_pnl_bps),
+        pl.Series("target_hypothetical_return_bps", realized_pnl_bps),
         pl.lit(direction).alias("momentum_direction"),
     ])

@@ -72,9 +72,9 @@ def generate_micro_bars_and_signals(trades_df: pl.DataFrame) -> pl.DataFrame:
     min_bars_from_sec = (
         sec_bars_enriched.group_by_dynamic("ts_event", every="1m")
         .agg([
-            pl.col("close_1s").first().alias("open"),
-            pl.col("close_1s").max().alias("high"),
-            pl.col("close_1s").min().alias("low"),
+            pl.col("open_1s").first().alias("open"),
+            pl.col("high_1s").max().alias("high"),
+            pl.col("low_1s").min().alias("low"),
             pl.col("close_1s").last().alias("close"),
             pl.col("vol_1s").sum().alias("volume"),
             pl.col("buy_vol_1s").sum().alias("buy_vol"),
@@ -90,7 +90,7 @@ def generate_micro_bars_and_signals(trades_df: pl.DataFrame) -> pl.DataFrame:
             pl.col("flow_thrust_5s").last().fill_null(0.0).alias("exit_flow_thrust_5s"),
         ])
         .with_columns([
-            (pl.col("ts_event").dt.truncate("1d").alias("trade_date")),  # Extract trading session date
+            (pl.col("ts_event").dt.convert_time_zone("America/New_York").dt.date().alias("trade_date")),  # Extract trading session date
             pl.col("realized_variance").sqrt().alias("realized_vol_1m"),
             # Parkinson Volatility - more robust measure of volatility compared to volatility derived from closing price
             (((pl.col("high") / pl.col("low")).log().pow(2)) / (4 * np.log(2))).sqrt().alias("parkinson_vol"),
@@ -176,7 +176,7 @@ def generate_micro_bars_and_signals(trades_df: pl.DataFrame) -> pl.DataFrame:
         .drop_nulls()
     )
 
-    return processed
+    return processed, sec_bars
 
 
 def sweep_micro_parameters(

@@ -68,6 +68,7 @@ def main():
     data_dir = "data"
     parquet_paths = get_or_convert_parquet_files(data_dir="data", max_workers=4)
     daily_feature_dfs = []
+    daily_second_dfs = []
     print("\nProcessing daily files...")
 
     # Extract signals per day
@@ -75,13 +76,15 @@ def main():
         trades = load_mbo_trades(path)
         # Filter raw trades to 09:30 - 16:00 US Eastern
         trades_rth = filter_regular_trading_hours(trades, time_col="ts_event")
-        day_signals = generate_micro_bars_and_signals(trades_rth)
+        day_signals, day_seconds = generate_micro_bars_and_signals(trades_rth)
         if len(day_signals) > 0:
             daily_feature_dfs.append(day_signals)
+            daily_second_dfs.append(day_seconds)
             print(f"  {path.name}: {len(day_signals):,} bars")
 
     # Stack all days
-    full_dataset = pl.concat(daily_feature_dfs)
+    full_dataset = pl.concat(daily_feature_dfs).sort("ts_event")
+    full_seconds = pl.concat(daily_second_dfs).sort("ts_event")
     print(f"\nAll days processed. Total aggregated bars: {len(full_dataset):,}")
 
     # Run statistical diagnostics
@@ -99,6 +102,7 @@ def main():
     df_long = label_momentum_episodes(
         full_dataset,
         direction="long",
+        sec_bars=full_seconds,
         k_baseline=15,
         z_thresh=2.0,
         min_stop_bps=4.0,
@@ -118,6 +122,7 @@ def main():
     df_short = label_momentum_episodes(
         full_dataset,
         direction="short",
+        sec_bars=full_seconds,
         k_baseline=15,
         z_thresh=2.0,
         min_stop_bps=4.0,

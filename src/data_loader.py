@@ -78,18 +78,21 @@ def filter_regular_trading_hours(
   """
     # 1. Ensure UTC timezone awareness
     if df[time_col].dtype.time_zone is None:
-        ts_expr = pl.col(time_col).dt.replace_time_zone("UTC")
-    else:
-        ts_expr = pl.col(time_col)
+        df = df.with_columns(
+            pl.col(time_col).dt.replace_time_zone("UTC")
+        )
+
+    ts_ny = (
+        pl.col(time_col)
+        .dt.convert_time_zone("America/New_York")
+    )
 
     # 2. Convert to US/Eastern and filter by time of day
     return (
-        df.with_columns(
-            ts_expr.dt.convert_time_zone("America/New_York").alias("ts_ny")
-        )
+        df.with_columns(ts_ny.alias("ts_ny"))
         .filter(
-            (pl.col("ts_ny").dt.time() >= pl.time(9, 30, 0))
-            & (pl.col("ts_ny").dt.time() <= pl.time(16, 0, 0))
+            (pl.col("ts_ny").dt.time() >= pl.time(9, 30))
+            & (pl.col("ts_ny").dt.time() < pl.time(16, 0))
         )
         .drop("ts_ny")
     )
