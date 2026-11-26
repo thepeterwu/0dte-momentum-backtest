@@ -9,6 +9,8 @@ import polars as pl
 
 
 def evaluate_signals(df):
+    # Filter unavailable outcomes only after all clock-based features exist.
+    df = df.drop_nulls(["persistent_delta_3m", "fwd_return_5m", "fwd_return_15m"])
     # Extract Arrays
     p_delta = df["persistent_delta_3m"].to_numpy()
     fwd_5m = df["fwd_return_5m"].to_numpy()

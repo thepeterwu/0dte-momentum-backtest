@@ -28,6 +28,9 @@ def first_touch_1s(
     window = sec_bars.filter(
         (pl.col("ts_event") >= start) & (pl.col("ts_event") < end)
     )
+    if "has_trade" in window.columns:
+        # Complete clock bars may contain empty seconds, not executions.
+        window = window.filter(pl.col("has_trade"))
     # Duplicate timestamps cannot establish ordering either.
     window = window.group_by("ts_event").agg(
         pl.col("high_1s").max(), pl.col("low_1s").min()
@@ -67,6 +70,8 @@ def label_momentum_episodes(
     if direction not in ["long", "short"]:
         raise ValueError("direction must be either 'long' or 'short'")
     if sec_bars is not None:
+        if "has_trade" in sec_bars.columns:
+            sec_bars = sec_bars.filter(pl.col("has_trade"))
         sec_bars = sec_bars.select("ts_event", "high_1s", "low_1s").sort("ts_event")
         timestamps = df["ts_event"].to_list()
 
@@ -127,6 +132,10 @@ def label_momentum_episodes(
     active_z = df["z_impulse_c2c"].to_numpy()
     active_std = df["std_dev_base_c2c"].to_numpy()
     active_impulse_col = "z_impulse_c2c"
+    signal_eligible = (
+        df["signal_eligible"].fill_null(False).to_numpy()
+        if "signal_eligible" in df.columns else np.ones(len(df), dtype=bool)
+    )
     box_exp_short = df["max_intra_box_expansion_short"].to_numpy()
     thrust_5s = df["exit_flow_thrust_5s"].to_numpy()
     dist_low_15m = df["dist_lowest_15m_bps"].to_numpy()
@@ -173,7 +182,7 @@ def label_momentum_episodes(
     t = k_baseline + 1
     while t < n - max_horizon:
         p_start = closes[t]
-        if p_start <= 0.0:
+        if not signal_eligible[t] or not np.isfinite(p_start) or p_start <= 0.0:
             t += 1
             continue
 

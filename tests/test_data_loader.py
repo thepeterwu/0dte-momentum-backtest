@@ -6,7 +6,8 @@ import unittest
 
 import polars as pl
 
-from src.data_loader import build_trade_bars, load_mbo_trades
+from src.data_loader import load_mbo_trades
+from src.signals import build_trade_bars
 
 
 class TradeBarTests(unittest.TestCase):
