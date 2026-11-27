@@ -2,6 +2,8 @@ import numpy as np
 import plotly.graph_objects as go
 import polars as pl
 
+from src.labelling import usable_target_mask
+
 
 def plot_multi_event_momentum_sample(
         df: pl.DataFrame,
@@ -28,12 +30,8 @@ def plot_multi_event_momentum_sample(
         if "target_mfe_bps" in df.columns
         else np.zeros(len(df))
     )
-    # Realized exit PnL (net exit at stop/horizon, can be negative)
-    pnl_arr = (
-        df["target_realized_pnl_bps"].to_numpy()
-        if "target_realized_pnl_bps" in df.columns
-        else np.zeros(len(df))
-    )
+    # Hypothetical barrier/timeout returns before execution costs.
+    pnl_arr = df["target_hypothetical_return_bps"].to_numpy()
     z_arr = (
         df["z_impulse"].to_numpy()
         if "z_impulse" in df.columns
@@ -44,26 +42,21 @@ def plot_multi_event_momentum_sample(
         if "dynamic_horizon" in df.columns
         else np.full(len(df), 15)
     )
-    is_cand_arr = (
-        df["is_candidate"].to_numpy()
-        if "is_candidate" in df.columns
-        else np.zeros(len(df), dtype=bool)
-    )
-
-    # Filter candidate impulse indices
+    if "session_close" in df.columns:
+        # Show the same shortened holding window used by the labeller near close.
+        remaining = df.select(
+            ((pl.col("session_close") - pl.col("ts_event")).dt.total_minutes() - 1)
+            .clip(lower_bound=0)
+        ).to_series().to_numpy()
+        dyn_h_arr = np.minimum(dyn_h_arr, remaining)
+    # Select valid events without removing clock rows: end indices stay aligned.
+    usable = usable_target_mask(df).to_numpy()
+    if "momentum_direction" in df.columns:
+        usable = usable & (df["momentum_direction"] == direction).fill_null(False).to_numpy()
     if require_positive_only:
-        event_indices = np.where(labels_arr == 1)[0]
-    elif "is_candidate" in df.columns and is_cand_arr.any():
-        event_indices = np.where(is_cand_arr)[0]
-    elif (ends_arr != -1).any():
-        event_indices = np.where(ends_arr != -1)[0]
-    elif (labels_arr == 1).any():
-        event_indices = np.where(labels_arr == 1)[0]
-    elif (z_arr >= 1.5).any():
-        event_indices = np.where(z_arr >= 1.5)[0]
+        event_indices = np.where(usable & (labels_arr == 1))[0]
     else:
-        print("Error: No valid event triggers found in dataset.")
-        return
+        event_indices = np.where(usable)[0]
 
     if len(event_indices) < min_events:
         print(
@@ -255,14 +248,14 @@ def plot_multi_event_momentum_sample(
             )
         )
 
-        # Top-staggered pill badge showing Net Realized PnL alongside Peak Excursion
+        # Hypothetical return and peak excursion, before execution costs.
         y_pos = stagger_y_tiers[k % len(stagger_y_tiers)]
         status_label = "WIN" if is_winner else "FAIL"
         pnl_sign = "+" if pnl_pct >= 0 else ""
 
         badge_text = (
             f"#{k + 1} {status_label} "
-            f"PnL: {pnl_sign}{pnl_pct:.2f}% "
+            f"Hyp. return: {pnl_sign}{pnl_pct:.2f}% "
             f"(Peak: +{mfe_pct:.2f}%) | H={dyn_h}m"
         )
 

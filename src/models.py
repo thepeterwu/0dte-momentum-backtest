@@ -1,7 +1,22 @@
-import lightgbm as lgb
-import polars as pl
 import numpy as np
-from sklearn.metrics import classification_report, roc_auc_score, precision_recall_curve
+import polars as pl
+
+# Training dependencies are optional for label audits and threshold reports.
+try:
+    import lightgbm as lgb
+except ModuleNotFoundError as exc:
+    if exc.name != "lightgbm":
+        raise
+    lgb = None
+
+try:
+    from sklearn.metrics import roc_auc_score
+except ModuleNotFoundError as exc:
+    if exc.name != "sklearn":
+        raise
+    roc_auc_score = None
+
+from src.labelling import usable_target_mask
 
 
 #   TODO: Implement Max drawdown
@@ -14,6 +29,17 @@ def evaluate_trading_thresholds(
         candidate_test_df,
         direction: str = "long",
 ):
+    # Apply the same sample gate to metadata, labels and predictions together.
+    metadata = candidate_test_df if isinstance(candidate_test_df, pl.DataFrame) else pl.from_pandas(candidate_test_df)
+    if not (len(metadata) == len(y_test) == len(preds_prob)):
+        raise ValueError("Evaluation metadata, labels and predictions must have equal lengths")
+    valid = usable_target_mask(metadata).to_numpy()
+    metadata = metadata.filter(pl.Series(valid))
+    y_test, preds_prob = np.asarray(y_test)[valid], np.asarray(preds_prob)[valid]
+    if not len(metadata):
+        print(f"[{direction.upper()}] No usable outcomes to evaluate.")
+        return
+
     print("\n" + "=" * 88)
     print(
         f"   {direction.upper()} MOMENTUM PERFORMANCE ACROSS PROBABILITY"
@@ -27,12 +53,8 @@ def evaluate_trading_thresholds(
         f" {base_rate:.1f}%\n"
     )
 
-    mfe_arr = candidate_test_df["target_mfe_bps"].to_numpy()
-    pnl_arr = (
-        candidate_test_df["target_realized_pnl_bps"].to_numpy()
-        if "target_realized_pnl_bps" in candidate_test_df.columns
-        else np.zeros(len(candidate_test_df))
-    )
+    mfe_arr = metadata["target_mfe_bps"].to_numpy()
+    pnl_arr = metadata["target_hypothetical_return_bps"].to_numpy()
 
     for thresh in [0.20, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55]:
         mask = preds_prob >= thresh
@@ -45,7 +67,7 @@ def evaluate_trading_thresholds(
             print(
                 f"Cutoff >= {thresh:.2f} | Trades: {trades:3d} ({trades / len(y_test) * 100:4.1f}%) | "
                 f"Win Rate: {win_rate:5.1f}% | "
-                f"Realized PnL: {avg_pnl / 100:+.2f}% ({avg_pnl:+.1f} bps) | "
+                f"Hypothetical return: {avg_pnl / 100:+.2f}% ({avg_pnl:+.1f} bps) | "
                 f"Avg MFE: +{avg_mfe / 100:.2f}% (+{avg_mfe:.1f} bps)"
             )
         else:
@@ -78,9 +100,9 @@ def train_momentum_classifier(df: pl.DataFrame, direction: str = "long", cooldow
         "session_drift_bps",  # session trend to stop shorting into strong momentum
     ]
 
-    # Apply the non-overlapping candidate filter
+    # Usable candidates only: exclude invalid outcomes BEFORE the train/test split.
     candidate_pl = df.filter(
-        pl.col("is_candidate") & (pl.col("momentum_direction") == direction)
+        usable_target_mask(df) & (pl.col("momentum_direction") == direction)
     )
 
     # 2. Count raw unconstrained impulse triggers across the dataset
@@ -100,7 +122,7 @@ def train_momentum_classifier(df: pl.DataFrame, direction: str = "long", cooldow
     )
     print(
         f"  Raw triggers: {n_raw_triggers:,} -> Independent events:"
-        f" {n_independent:,} (Suppressed {n_suppressed:,} duplicates)"
+        f" {n_independent:,} usable (Excluded {n_suppressed:,} overlapping/ineligible/unusable triggers)"
     )
 
     if len(candidate_pl) < 20:
@@ -137,11 +159,11 @@ def train_momentum_classifier(df: pl.DataFrame, direction: str = "long", cooldow
     print(f"\n--- [{direction.upper()}] DATASET PARTITION CHECK ---")
     print(
         f"Train Pool: {len(y_train)} bars | Positives (Winners): {n_pos_train} |"
-        f" Negatives (Stops): {n_neg_train}"
+        f" Negatives (Stops/Timeouts): {n_neg_train}"
     )
     print(
         f"Test  Pool: {len(y_test)} bars | Positives (Winners): {n_pos_test} |"
-        f" Negatives (Stops): {n_neg_test}"
+        f" Negatives (Stops/Timeouts): {n_neg_test}"
     )
 
     if n_pos_train == 0:
@@ -156,6 +178,9 @@ def train_momentum_classifier(df: pl.DataFrame, direction: str = "long", cooldow
     # Dynamic child samples: adapts cleanly from 23 days to 80 days
     min_child = max(10, min(30, int(len(X_train) * 0.05)))
 
+    if lgb is None or roc_auc_score is None:
+        raise ModuleNotFoundError("Model fitting requires lightgbm and scikit-learn")
+
     clf = lgb.LGBMClassifier(
         n_estimators=100,
         learning_rate=0.03,  # set to 0.02 for larger datasets
@@ -169,7 +194,7 @@ def train_momentum_classifier(df: pl.DataFrame, direction: str = "long", cooldow
         random_state=42,
         verbosity=-1,  # -1 = Fatal only (silences Info and Warnings)
         force_col_wise=True,  # Removes the threading evaluation overhead prompt
-        importance_type="gain", # Use information gain instead of default split count
+        importance_type="gain",  # Use information gain instead of default split count
     )
 
     clf.fit(X_train, y_train)

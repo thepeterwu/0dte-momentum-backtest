@@ -11,6 +11,9 @@ pip install -r requirements.txt
 
 # Momentum 
 
+Outcome columns, warning reasons, verified data examples and early-close handling
+are documented in [Target validity and session boundaries](docs/target_validity.md).
+
 
 
 # Vol surface

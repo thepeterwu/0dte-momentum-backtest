@@ -1,8 +1,8 @@
 import math
+import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 
 import polars as pl
 

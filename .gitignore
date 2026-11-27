@@ -222,3 +222,6 @@ __marimo__/
 # Databento Data
 data/*.parquet
 data/*.dbn*
+
+# Local outcome audit records (documentation contains the audit summary).
+logs/

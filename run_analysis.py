@@ -1,11 +1,12 @@
-from src.data_loader import load_mbo_trades, get_or_convert_parquet_files, filter_regular_trading_hours
-from src.signals import generate_micro_bars_and_signals
-from src.labelling import label_momentum_episodes
-from src.visualization import plot_multi_event_momentum_sample
-from src.models import train_momentum_classifier
-import scipy.stats as stats
 import numpy as np
 import polars as pl
+import scipy.stats as stats
+
+from src.data_loader import load_mbo_trades, get_or_convert_parquet_files, filter_regular_trading_hours
+from src.labelling import label_momentum_episodes
+from src.models import train_momentum_classifier
+from src.signals import generate_micro_bars_and_signals
+from src.visualization import plot_multi_event_momentum_sample
 
 
 def evaluate_signals(df):
@@ -34,7 +35,9 @@ def evaluate_signals(df):
     print("\n--- Conditional Forward 15m Momentum Edge ---")
     print(f"Long  (Delta > +0.4) [{np.sum(strong_buyers):,} bars]: {np.mean(fwd_15m[strong_buyers]) * 10000:+.2f} bps")
     print(
-        f"Short (Delta < -0.4) [{np.sum(strong_sellers):,} bars]: {np.mean(fwd_15m[strong_sellers]) * 10000:+.2f} bps")
+        f"Short (Delta < -0.4) [{np.sum(strong_sellers):,} bars]: "
+        f"{-np.mean(fwd_15m[strong_sellers]) * 10000:+.2f} bps"
+    )
 
 
     # # Debugging --------------------------------------------------------------------------------------------------------
@@ -63,7 +66,9 @@ def evaluate_signals(df):
     print(
         f"Confirmed Longs  [{len(confirmed_longs):,} bars]: {confirmed_longs['fwd_return_15m'].mean() * 10000:+.2f} bps")
     print(
-        f"Confirmed Shorts [{len(confirmed_shorts):,} bars]: {confirmed_shorts['fwd_return_15m'].mean() * 10000:+.2f} bps")
+        f"Confirmed Shorts [{len(confirmed_shorts):,} bars]: "
+        f"{-confirmed_shorts['fwd_return_15m'].mean() * 10000:+.2f} bps"
+    )
 
 
 def main():
@@ -76,7 +81,7 @@ def main():
     # Extract signals per day
     for path in parquet_paths:
         trades = load_mbo_trades(path)
-        # Filter raw trades to 09:30 - 16:00 US Eastern
+        # Filter raw trades to the scheduled session, including early closes.
         trades_rth = filter_regular_trading_hours(trades, time_col="ts_event")
         day_signals, day_seconds = generate_micro_bars_and_signals(trades_rth)
         if len(day_signals) > 0:
@@ -90,10 +95,13 @@ def main():
     print(f"\nAll days processed. Total aggregated bars: {len(full_dataset):,}")
 
     # Run statistical diagnostics
+    # Select 09:45–10:59 and 15:00–15:59 New York time.
+    ts_ny = pl.col("ts_event").dt.convert_time_zone("America/New_York")
+
     momentum_hours = full_dataset.filter(
-        (pl.col("ts_event").dt.hour() == 9) & (pl.col("ts_event").dt.minute() >= 45) |
-        (pl.col("ts_event").dt.hour() == 10) |
-        (pl.col("ts_event").dt.hour() == 15)
+        ((ts_ny.dt.hour() == 9) & (ts_ny.dt.minute() >= 45))
+        | (ts_ny.dt.hour() == 10)
+        | (ts_ny.dt.hour() == 15)
     )
     evaluate_signals(momentum_hours)
 
